@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Player } from '@remotion/player';
 import {
   CheckCircle2,
@@ -10,6 +10,7 @@ import {
   Film,
   Home,
   Layers,
+  Pause,
   Play,
   RotateCcw,
   SlidersHorizontal,
@@ -77,6 +78,33 @@ export const App: React.FC = () => {
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('controls');
   const [copied, setCopied] = useState(false);
   const [benchmark, setBenchmark] = useState<BenchmarkRecord | null>(null);
+  const [syncPlaying, setSyncPlaying] = useState(false);
+  const compareVidRefs = useRef<Array<HTMLVideoElement | null>>([]);
+
+  const handleToggleSyncPlay = () => {
+    const vids = compareVidRefs.current.filter((v): v is HTMLVideoElement => v !== null);
+    if (vids.length === 0) return;
+    if (syncPlaying) {
+      vids.forEach((v) => v.pause());
+      setSyncPlaying(false);
+    } else {
+      vids.forEach((v) => {
+        if (v.currentTime >= 11.8) v.currentTime = 0;
+        v.muted = true;
+        void v.play().catch(() => undefined);
+      });
+      setSyncPlaying(true);
+    }
+  };
+
+  const handleResetSyncVideos = () => {
+    const vids = compareVidRefs.current.filter((v): v is HTMLVideoElement => v !== null);
+    vids.forEach((v) => {
+      v.pause();
+      v.currentTime = 0;
+    });
+    setSyncPlaying(false);
+  };
 
   useEffect(() => {
     fetch('./data/benchmark.json')
@@ -342,34 +370,140 @@ export const App: React.FC = () => {
 
               {viewTab === 'outputs' && (
                 <div className="vd-outputs-pane">
+                  <div className="vd-sync-bar">
+                    <div>
+                      <strong>Đối chiếu 4 video thật (12s • 1280×720 • 30fps)</strong>
+                      <p className="vd-sync-sub">
+                        2 video xuất trực tiếp từ Vita Dream (trên) và 2 video dựng bằng code Remotion (dưới).
+                      </p>
+                    </div>
+                    <div className="vd-sync-actions">
+                      <button className="vd-primary-pill" onClick={handleToggleSyncPlay}>
+                        {syncPlaying ? <Pause size={13} /> : <Play size={13} />}
+                        <span>{syncPlaying ? 'Tạm dừng cả 4' : 'Phát đồng bộ cả 4'}</span>
+                      </button>
+                      <button
+                        className="vd-ghost-icon"
+                        onClick={handleResetSyncVideos}
+                        title="Đưa cả 4 video về 0:00"
+                        aria-label="Đưa cả 4 video về 0:00"
+                      >
+                        <RotateCcw size={14} />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="vd-group-label">Video thực tế từ Vita Dream (mô hình AI)</div>
                   <div className="vd-video-grid">
                     <div className="vd-video-card">
                       <div className="vd-video-card-head">
-                        <span>vn-network-v1-vi.mp4</span>
-                        <a href="./videos/vn-network-v1-vi.mp4" download className="vd-dl-link">
-                          <Download size={13} /> Tải MP4
+                        <span className="vd-head-left">
+                          <strong>Lượt 1 • Wan 3.0</strong>
+                          <span className="vd-tag-danger">Sai chữ / địa lý</span>
+                        </span>
+                        <a
+                          href="./videos/vita-case1-diffusion.mp4"
+                          download
+                          className="vd-dl-link"
+                        >
+                          <Download size={13} /> Tải
                         </a>
                       </div>
                       <video
-                        src="./videos/vn-network-v1-vi.mp4"
-                        poster="./compare/code-v1-final.jpg"
+                        ref={(el) => {
+                          compareVidRefs.current[0] = el;
+                        }}
+                        src="./videos/vita-case1-diffusion.mp4"
+                        poster="./compare/vita-case1-thumb.jpg"
                         controls
                         playsInline
+                        preload="metadata"
+                        onEnded={() => setSyncPlaying(false)}
                         className="vd-video-el"
                       />
                     </div>
                     <div className="vd-video-card">
                       <div className="vd-video-card-head">
-                        <span>vn-network-v2-en.mp4</span>
-                        <a href="./videos/vn-network-v2-en.mp4" download className="vd-dl-link">
-                          <Download size={13} /> Tải MP4
+                        <span className="vd-head-left">
+                          <strong>Bản cuối • Vita Dream</strong>
+                          <span className="vd-tag-muted">Chữ tĩnh giây 12</span>
+                        </span>
+                        <a
+                          href="./videos/vita-case2-endframe.mp4"
+                          download
+                          className="vd-dl-link"
+                        >
+                          <Download size={13} /> Tải
                         </a>
                       </div>
                       <video
+                        ref={(el) => {
+                          compareVidRefs.current[1] = el;
+                        }}
+                        src="./videos/vita-case2-endframe.mp4"
+                        poster="./compare/vita-case2-thumb.jpg"
+                        controls
+                        playsInline
+                        preload="metadata"
+                        onEnded={() => setSyncPlaying(false)}
+                        className="vd-video-el"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="vd-group-label">Video prototype dựng bằng code (Remotion • 0 credit video)</div>
+                  <div className="vd-video-grid">
+                    <div className="vd-video-card">
+                      <div className="vd-video-card-head">
+                        <span className="vd-head-left">
+                          <strong>v1 • Tiếng Việt (Đỏ)</strong>
+                          <span className="vd-tag-ok">0 cr video</span>
+                        </span>
+                        <a
+                          href="./videos/vn-network-v1-vi.mp4"
+                          download
+                          className="vd-dl-link"
+                        >
+                          <Download size={13} /> Tải
+                        </a>
+                      </div>
+                      <video
+                        ref={(el) => {
+                          compareVidRefs.current[2] = el;
+                        }}
+                        src="./videos/vn-network-v1-vi.mp4"
+                        poster="./compare/code-v1-final.jpg"
+                        controls
+                        playsInline
+                        preload="metadata"
+                        onEnded={() => setSyncPlaying(false)}
+                        className="vd-video-el"
+                      />
+                    </div>
+                    <div className="vd-video-card">
+                      <div className="vd-video-card-head">
+                        <span className="vd-head-left">
+                          <strong>v2 • English (Cyan)</strong>
+                          <span className="vd-tag-ok">0 cr video</span>
+                        </span>
+                        <a
+                          href="./videos/vn-network-v2-en.mp4"
+                          download
+                          className="vd-dl-link"
+                        >
+                          <Download size={13} /> Tải
+                        </a>
+                      </div>
+                      <video
+                        ref={(el) => {
+                          compareVidRefs.current[3] = el;
+                        }}
                         src="./videos/vn-network-v2-en.mp4"
                         poster="./compare/code-v2-final.jpg"
                         controls
                         playsInline
+                        preload="metadata"
+                        onEnded={() => setSyncPlaying(false)}
                         className="vd-video-el"
                       />
                     </div>

@@ -20,6 +20,12 @@ import specV1ViRaw from './specs/spec-v1-vi.json';
 import specV2EnRaw from './specs/spec-v2-en.json';
 import { ShotSpec } from './specs/types';
 import { VnDataNetworkScene } from './remotion/VnDataNetworkScene';
+import {
+  MAX_DISTANCE_KM,
+  MIN_DISTANCE_KM,
+  distanceKmToZoom,
+  zoomToDistanceKm,
+} from './remotion/projection';
 import { CompareSlider } from './components/CompareSlider';
 
 interface BenchmarkRecord {
@@ -33,6 +39,7 @@ interface BenchmarkRecord {
   };
   bundleAssets: {
     basemapKb: number;
+    worldBasemapKb?: number;
     geojsonKb: number;
     totalMapKb: number;
   };
@@ -323,7 +330,11 @@ export const App: React.FC = () => {
                   <div className="vd-player-frame">
                     <Player
                       component={VnDataNetworkScene}
-                      inputProps={{ spec, basemapSrc: './data/basemap-dark.jpg' }}
+                      inputProps={{
+                        spec,
+                        basemapSrc: './data/basemap-dark.jpg',
+                        worldBasemapSrc: './data/world-dark.jpg',
+                      }}
                       durationInFrames={durationInFrames}
                       compositionWidth={spec.width || 1280}
                       compositionHeight={spec.height || 720}
@@ -530,8 +541,11 @@ export const App: React.FC = () => {
                             {benchmark.bundleAssets.totalMapKb.toFixed(1)} KB
                           </strong>
                           <span className="vd-bench-sub">
-                            Ảnh nền {benchmark.bundleAssets.basemapKb.toFixed(1)} KB • GeoJSON{' '}
-                            {benchmark.bundleAssets.geojsonKb.toFixed(1)} KB
+                            Vùng VN {benchmark.bundleAssets.basemapKb.toFixed(1)} KB
+                            {benchmark.bundleAssets.worldBasemapKb
+                              ? ` • Thế giới ${benchmark.bundleAssets.worldBasemapKb.toFixed(1)} KB`
+                              : ''}{' '}
+                            • GeoJSON {benchmark.bundleAssets.geojsonKb.toFixed(1)} KB
                           </span>
                         </div>
                         {benchmark.renders.map((r) => (
@@ -673,24 +687,57 @@ export const App: React.FC = () => {
                     </div>
 
                     <div className="vd-field-group">
-                      <label className="vd-field-label">Camera 2.5D</label>
-                      <div className="vd-slider-row">
-                        <span>Zoom đầu</span>
-                        <input
-                          type="range"
-                          min={5.25}
-                          max={5.75}
-                          step={0.02}
-                          value={spec.camera.fromZoom}
-                          onChange={(e) =>
-                            syncSpec({
-                              ...spec,
-                              camera: { ...spec.camera, fromZoom: Number(e.target.value) },
-                            })
-                          }
-                        />
-                        <span className="vd-mono-val">{spec.camera.fromZoom.toFixed(2)}</span>
-                      </div>
+                      <label className="vd-field-label">Camera 2.5D &amp; độ xa ban đầu</label>
+                      {(() => {
+                        const curDist =
+                          typeof spec.camera.startDistanceKm === 'number'
+                            ? spec.camera.startDistanceKm
+                            : zoomToDistanceKm(spec.camera.fromZoom);
+                        const setDistance = (km: number) => {
+                          syncSpec({
+                            ...spec,
+                            camera: {
+                              ...spec.camera,
+                              startDistanceKm: km,
+                              fromZoom: Number(distanceKmToZoom(km).toFixed(2)),
+                            },
+                          });
+                        };
+                        return (
+                          <>
+                            <div className="vd-slider-row vd-slider-dist">
+                              <span>Độ xa</span>
+                              <input
+                                type="range"
+                                min={MIN_DISTANCE_KM}
+                                max={MAX_DISTANCE_KM}
+                                step={100}
+                                value={curDist}
+                                onChange={(e) => setDistance(Number(e.target.value))}
+                              />
+                              <span className="vd-mono-val">
+                                {curDist.toLocaleString('en-US')} km
+                              </span>
+                            </div>
+                            <div className="vd-dist-presets">
+                              {[
+                                { label: 'Gần', km: 600 },
+                                { label: 'Khu vực', km: 2400 },
+                                { label: 'Châu lục', km: 5000 },
+                                { label: 'Rất xa', km: 10000 },
+                              ].map((preset) => (
+                                <button
+                                  key={preset.km}
+                                  className={`vd-mini-pill ${Math.abs(curDist - preset.km) < 150 ? 'is-active' : ''}`}
+                                  onClick={() => setDistance(preset.km)}
+                                >
+                                  {preset.label}
+                                </button>
+                              ))}
+                            </div>
+                          </>
+                        );
+                      })()}
                       <div className="vd-slider-row">
                         <span>Zoom cuối</span>
                         <input

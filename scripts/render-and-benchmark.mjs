@@ -64,6 +64,7 @@ async function main() {
   await fs.mkdir(PROPOSAL_ASSETS, { recursive: true });
 
   const basemapKb = await getKb(path.join(PUBLIC_DATA, 'basemap-dark.jpg'));
+  const worldBasemapKb = await getKb(path.join(PUBLIC_DATA, 'world-dark.jpg'));
   const geojsonKb = await getKb(path.join(PUBLIC_DATA, 'vn-official-hs-ts.json'));
 
   const specV1 = JSON.parse(
@@ -193,8 +194,9 @@ async function main() {
     },
     bundleAssets: {
       basemapKb,
+      worldBasemapKb,
       geojsonKb,
-      totalMapKb: Math.round((basemapKb + geojsonKb) * 10) / 10,
+      totalMapKb: Math.round((basemapKb + worldBasemapKb + geojsonKb) * 10) / 10,
     },
     renders,
   };

@@ -27,6 +27,7 @@ import {
 } from './map-assets';
 import {
   PERSPECTIVE_PX,
+  distanceKmToZoom,
   geoToMapPx,
   mapPxToScreen,
   zoomToScale,
@@ -36,6 +37,8 @@ export type VnDataNetworkProps = {
   spec: ShotSpec;
   /** Allows Vite web preview to pass a relative public URL (`./data/basemap-dark.jpg`) */
   basemapSrc?: string;
+  /** Global low-zoom satellite raster (`./data/world-dark.jpg`) */
+  worldBasemapSrc?: string;
 };
 
 const FONT_STACK =
@@ -79,34 +82,48 @@ function quadBezierPoint(
 export const VnDataNetworkScene: React.FC<VnDataNetworkProps> = ({
   spec,
   basemapSrc,
+  worldBasemapSrc,
 }) => {
   const frame = useCurrentFrame();
   const { fps, width, height, durationInFrames } = useVideoConfig();
   const timeSec = frame / fps;
 
-  // Smooth zoom-in curve (0s -> 8.2s), plus subtle alive drift to endframe (8.2s -> 12s)
-  const zoomProgress = interpolate(frame, [0, Math.round(fps * 8.2)], [0, 1], {
+  // Derive starting zoom from intuitive startDistanceKm when present
+  const effectiveFromZoom =
+    typeof spec.camera.startDistanceKm === 'number'
+      ? distanceKmToZoom(spec.camera.startDistanceKm)
+      : spec.camera.fromZoom;
+
+  // Ease tilt down gently when far from Earth so orbital views stay clean with zero horizon gap
+  const tiltDistanceFactor = interpolate(effectiveFromZoom, [1.85, 4.4], [0.18, 1], {
     extrapolateLeft: 'clamp',
     extrapolateRight: 'clamp',
-    easing: Easing.bezier(0.22, 1, 0.36, 1),
+  });
+  const effectiveFromTiltDeg = spec.camera.fromTiltDeg * tiltDistanceFactor;
+
+  // Balanced cinematic dive curve (0s -> 9.0s), plus subtle alive drift to endframe (9.0s -> 12s)
+  const zoomProgress = interpolate(frame, [0, Math.round(fps * 9.0)], [0, 1], {
+    extrapolateLeft: 'clamp',
+    extrapolateRight: 'clamp',
+    easing: Easing.bezier(0.32, 0.08, 0.24, 1),
   });
   const driftProgress = interpolate(
     frame,
-    [Math.round(fps * 8.2), durationInFrames - 1],
+    [Math.round(fps * 9.0), durationInFrames - 1],
     [0, 1],
     { extrapolateLeft: 'clamp', extrapolateRight: 'clamp' },
   );
 
   const zoom =
-    interpolate(zoomProgress, [0, 1], [spec.camera.fromZoom, spec.camera.toZoom]) +
+    interpolate(zoomProgress, [0, 1], [effectiveFromZoom, spec.camera.toZoom]) +
     driftProgress * 0.08;
   const tiltDeg =
     interpolate(
       zoomProgress,
       [0, 1],
-      [spec.camera.fromTiltDeg, spec.camera.toTiltDeg],
+      [effectiveFromTiltDeg, spec.camera.toTiltDeg],
     ) -
-    driftProgress * 1.6;
+    driftProgress * 1.4;
 
   const camLon = interpolate(
     zoomProgress,
@@ -207,6 +224,41 @@ export const VnDataNetworkScene: React.FC<VnDataNetworkProps> = ({
   const nhaTrangPx = geoToMapPx(nhaTrangGeo[0], nhaTrangGeo[1], BASEMAP_META);
 
   const resolvedBasemapSrc = basemapSrc ?? staticFile('data/basemap-dark.jpg');
+  const resolvedWorldSrc = worldBasemapSrc ?? staticFile('data/world-dark.jpg');
+
+  // Exact placement of the global z=3 Web Mercator world image behind the regional z=6 Vietnam tile
+  const { xMin, xMax, yMin, yMax } = BASEMAP_META.boundsMerc;
+  const worldPxW = BASEMAP_META.width / (xMax - xMin);
+  const worldPxH = BASEMAP_META.height / (yMax - yMin);
+  const worldLeft = -xMin * worldPxW;
+  const worldTop = -yMin * worldPxH;
+
+  // Cross-fade regional high-res basemap smoothly onto the global layer
+  const regionalOpacity = interpolate(zoom, [2.75, 3.85], [0, 1], {
+    extrapolateLeft: 'clamp',
+    extrapolateRight: 'clamp',
+  });
+
+  // When far away from Earth, show a single clean VIETNAM beacon that cross-fades into the 5 city labels
+  const countryLabelOpacity = interpolate(zoom, [3.15, 3.9], [1, 0], {
+    extrapolateLeft: 'clamp',
+    extrapolateRight: 'clamp',
+  });
+  const detailLabelsOpacity = interpolate(zoom, [3.45, 4.15], [0, 1], {
+    extrapolateLeft: 'clamp',
+    extrapolateRight: 'clamp',
+  });
+  const vnBeaconPx = geoToMapPx(107.6, 15.8, BASEMAP_META);
+  const vnBeaconScr = mapPxToScreen(
+    vnBeaconPx[0],
+    vnBeaconPx[1],
+    camMx,
+    camMy,
+    scale,
+    tiltDeg,
+    width,
+    height,
+  );
 
   return (
     <AbsoluteFill
@@ -217,7 +269,7 @@ export const VnDataNetworkScene: React.FC<VnDataNetworkProps> = ({
         opacity: introOpacity,
       }}
     >
-      {/* 2.5D Tilted World Plane (Raster + Vector GeoJSON clipped strictly to Vietnam) */}
+      {/* 2.5D Tilted World Plane (Global Raster + Regional High-Res Raster + Vector GeoJSON clipped strictly to Vietnam) */}
       <div
         style={{
           position: 'absolute',
@@ -230,13 +282,41 @@ export const VnDataNetworkScene: React.FC<VnDataNetworkProps> = ({
           willChange: 'transform',
         }}
       >
+        {/* Seamless horizontal world wrap so even 12,000 km zoom shows zero side edges */}
+        {[-1, 0, 1].map((wrapIdx) => (
+          <Img
+            key={`world-${wrapIdx}`}
+            src={resolvedWorldSrc}
+            style={{
+              position: 'absolute',
+              left: worldLeft + wrapIdx * worldPxW,
+              top: worldTop,
+              width: worldPxW,
+              height: worldPxH,
+              maxWidth: 'none',
+              display: 'block',
+              filter: 'contrast(1.08) brightness(0.92)',
+              pointerEvents: 'none',
+            }}
+          />
+        ))}
+
+        {/* Regional high-detail Southeast Asia / Vietnam raster with feathered edges */}
         <Img
           src={resolvedBasemapSrc}
           style={{
+            position: 'absolute',
+            left: 0,
+            top: 0,
             width: BASEMAP_META.width,
             height: BASEMAP_META.height,
             display: 'block',
+            opacity: regionalOpacity,
             filter: 'contrast(1.08) brightness(0.92)',
+            WebkitMaskImage:
+              'radial-gradient(ellipse 92% 92% at 50% 50%, rgba(0,0,0,1) 62%, rgba(0,0,0,0) 100%)',
+            maskImage:
+              'radial-gradient(ellipse 92% 92% at 50% 50%, rgba(0,0,0,1) 62%, rgba(0,0,0,0) 100%)',
           }}
         />
 
@@ -523,8 +603,32 @@ export const VnDataNetworkScene: React.FC<VnDataNetworkProps> = ({
         viewBox={`0 0 ${width} ${height}`}
         style={{ position: 'absolute', inset: 0, pointerEvents: 'none' }}
       >
-        {/* City pin anchors & leader lines (scale together with map zoom) */}
-        {projectedPins.map((p) => {
+        {/* Orbital / continental radar beacon for Vietnam when zoomed far out */}
+        {countryLabelOpacity > 0.01 && (
+          <g opacity={countryLabelOpacity}>
+            <circle
+              cx={vnBeaconScr.x}
+              cy={vnBeaconScr.y}
+              r={18 + ((timeSec * 0.75) % 1) * 44}
+              fill="none"
+              stroke={spec.theme.primaryGlow}
+              strokeWidth={1.6}
+              strokeOpacity={0.7 * (1 - ((timeSec * 0.75) % 1))}
+            />
+            <circle
+              cx={vnBeaconScr.x}
+              cy={vnBeaconScr.y}
+              r={8}
+              fill={spec.theme.primaryGlow}
+              fillOpacity={0.4}
+            />
+            <circle cx={vnBeaconScr.x} cy={vnBeaconScr.y} r={3.5} fill="#ffffff" />
+          </g>
+        )}
+
+        {/* City pin anchors & leader lines (fade in cleanly once Vietnam has room) */}
+        <g opacity={detailLabelsOpacity}>
+          {projectedPins.map((p) => {
           const pinFactor = labelZoomFactor * Math.max(0.84, Math.min(1.16, p.scr.k));
           const ox = p.labelOffset[0] * pinFactor;
           const oy = p.labelOffset[1] * pinFactor;
@@ -580,10 +684,11 @@ export const VnDataNetworkScene: React.FC<VnDataNetworkProps> = ({
             </g>
           );
         })}
+        </g>
 
         {/* Archipelago leader lines (scale together with map zoom) */}
         {spec.archipelagos.enabled && (
-          <g opacity={islandReveal}>
+          <g opacity={islandReveal * detailLabelsOpacity}>
             {[
               {
                 scr: hoangSaScr,
@@ -623,42 +728,69 @@ export const VnDataNetworkScene: React.FC<VnDataNetworkProps> = ({
         )}
       </svg>
 
+      {/* Single country beacon label when zoomed far out */}
+      {countryLabelOpacity > 0.01 && (
+        <div
+          style={{
+            position: 'absolute',
+            left: vnBeaconScr.x,
+            top: vnBeaconScr.y - 28,
+            transform: 'translate(-50%, -100%)',
+            opacity: countryLabelOpacity,
+            pointerEvents: 'none',
+            padding: '4px 10px',
+            borderRadius: 999,
+            backgroundColor: 'rgba(8, 16, 30, 0.78)',
+            border: `1px solid ${spec.theme.primaryGlow}`,
+            color: '#ffffff',
+            fontSize: 13,
+            fontWeight: 700,
+            letterSpacing: '0.14em',
+            whiteSpace: 'nowrap',
+            boxShadow: `0 0 18px rgba(0,0,0,0.65)`,
+          }}
+        >
+          {spec.language === 'en' ? 'VIETNAM' : 'VIỆT NAM'}
+        </div>
+      )}
+
       {/* HTML Text Labels in 2D Screen Space (scale cleanly with camera zoom) */}
-      {projectedPins.map((p) => {
-        const pinFactor = labelZoomFactor * Math.max(0.84, Math.min(1.16, p.scr.k));
-        const textScale = labelZoomFactor * Math.pow(Math.max(0.86, Math.min(1.14, p.scr.k)), 0.55);
-        const lx = p.scr.x + p.labelOffset[0] * pinFactor;
-        const ly = p.scr.y + p.labelOffset[1] * pinFactor;
-        const isRightAlign = p.align === 'right';
-        return (
-          <div
-            key={`lbl-${p.id}`}
-            style={{
-              position: 'absolute',
-              left: isRightAlign ? undefined : lx + 8 * pinFactor,
-              right: isRightAlign ? width - lx + 8 * pinFactor : undefined,
-              top: ly,
-              transform: `translateY(-50%)`,
-              opacity: p.reveal,
-              color: spec.theme.labelColor,
-              fontSize: (p.isHub ? 20 : 17) * textScale,
-              fontWeight: 700,
-              letterSpacing: '0.06em',
-              whiteSpace: 'nowrap',
-              textShadow:
-                '0 2px 10px rgba(0,0,0,0.92), 0 0 18px rgba(0,0,0,0.65)',
-              display: 'flex',
-              alignItems: 'center',
-              gap: 6,
-            }}
-          >
-            <span>{p.label}</span>
-          </div>
-        );
-      })}
+      {detailLabelsOpacity > 0.01 &&
+        projectedPins.map((p) => {
+          const pinFactor = labelZoomFactor * Math.max(0.84, Math.min(1.16, p.scr.k));
+          const textScale = labelZoomFactor * Math.pow(Math.max(0.86, Math.min(1.14, p.scr.k)), 0.55);
+          const lx = p.scr.x + p.labelOffset[0] * pinFactor;
+          const ly = p.scr.y + p.labelOffset[1] * pinFactor;
+          const isRightAlign = p.align === 'right';
+          return (
+            <div
+              key={`lbl-${p.id}`}
+              style={{
+                position: 'absolute',
+                left: isRightAlign ? undefined : lx + 8 * pinFactor,
+                right: isRightAlign ? width - lx + 8 * pinFactor : undefined,
+                top: ly,
+                transform: `translateY(-50%)`,
+                opacity: p.reveal * detailLabelsOpacity,
+                color: spec.theme.labelColor,
+                fontSize: (p.isHub ? 20 : 17) * textScale,
+                fontWeight: 700,
+                letterSpacing: '0.06em',
+                whiteSpace: 'nowrap',
+                textShadow:
+                  '0 2px 10px rgba(0,0,0,0.92), 0 0 18px rgba(0,0,0,0.65)',
+                display: 'flex',
+                alignItems: 'center',
+                gap: 6,
+              }}
+            >
+              <span>{p.label}</span>
+            </div>
+          );
+        })}
 
       {/* Archipelago sovereignty labels (scale cleanly with camera zoom) */}
-      {spec.archipelagos.enabled && (
+      {spec.archipelagos.enabled && detailLabelsOpacity > 0.01 && (
         <>
           {[
             {
@@ -686,7 +818,7 @@ export const VnDataNetworkScene: React.FC<VnDataNetworkProps> = ({
                   left: item.scr.x + item.off[0] * f + 6 * f,
                   top: item.scr.y + item.off[1] * f,
                   transform: 'translateY(-50%)',
-                  opacity: islandReveal,
+                  opacity: islandReveal * detailLabelsOpacity,
                   pointerEvents: 'none',
                   whiteSpace: 'nowrap',
                 }}

@@ -21,6 +21,26 @@ export interface BasemapMeta {
 }
 
 export const PERSPECTIVE_PX = 1450;
+export const MIN_DISTANCE_KM = 500;
+export const MAX_DISTANCE_KM = 12000;
+
+/**
+ * Logarithmic mapping between intuitive camera distance (km above Earth)
+ * and Web Mercator zoom level.
+ *   500 km   -> z ~5.65 (close Vietnam frame)
+ *   2,400 km -> z ~3.72 (Southeast Asia)
+ *   5,000 km -> z ~2.83 (continental Asia & Pacific)
+ *   10,000 km -> z ~1.98 (near-global hemisphere)
+ */
+export function distanceKmToZoom(distanceKm: number): number {
+  const clamped = Math.max(MIN_DISTANCE_KM, Math.min(MAX_DISTANCE_KM, distanceKm));
+  return Math.max(1.75, Math.min(5.7, 5.65 - Math.log2(clamped / MIN_DISTANCE_KM) * 0.85));
+}
+
+export function zoomToDistanceKm(zoom: number): number {
+  const km = MIN_DISTANCE_KM * Math.pow(2, (5.65 - zoom) / 0.85);
+  return Math.round(Math.max(MIN_DISTANCE_KM, Math.min(MAX_DISTANCE_KM, km)));
+}
 
 export function lonToMercX(lon: number): number {
   return (lon + 180) / 360;

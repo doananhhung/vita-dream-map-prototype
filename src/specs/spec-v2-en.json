@@ -20,7 +20,8 @@
     "islandColor": "#7dd3fc"
   },
   "camera": {
-    "fromZoom": 5.38,
+    "startDistanceKm": 3600,
+    "fromZoom": 3.23,
     "toZoom": 5.8,
     "fromCenter": [108.4, 15.1],
     "toCenter": [107.8, 15.15],

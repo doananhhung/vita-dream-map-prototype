@@ -1,0 +1,13 @@
+{
+  "source": "NASA GIBS BlueMarble_NextGeneration (Public Domain)",
+  "projection": "EPSG:3857",
+  "zoom": 3,
+  "width": 2048,
+  "height": 2048,
+  "boundsMerc": {
+    "xMin": 0,
+    "xMax": 1,
+    "yMin": 0,
+    "yMax": 1
+  }
+}

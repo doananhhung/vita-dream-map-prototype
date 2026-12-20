@@ -27,6 +27,8 @@ export interface ArchipelagoLabelSpec {
 }
 
 export interface CameraSpec {
+  /** Initial camera altitude/distance in km (500..12000). Overrides fromZoom when set. */
+  startDistanceKm?: number;
   fromZoom: number;
   toZoom: number;
   fromCenter: [number, number]; // [lon, lat]

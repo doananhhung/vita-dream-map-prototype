@@ -1,0 +1,42 @@
+{
+  "measuredAt": "2026-12-20T14:47:08.967Z",
+  "bundleSeconds": 0.9,
+  "machine": {
+    "cpuModel": "AMD Ryzen 9 8940HX with Radeon Graphics",
+    "cpuCores": 32,
+    "ramGb": 15.3,
+    "nodeVersion": "v26.14.0",
+    "os": "win32 10.0.26300"
+  },
+  "bundleAssets": {
+    "basemapKb": 423.5,
+    "geojsonKb": 94,
+    "totalMapKb": 517.5
+  },
+  "renders": [
+    {
+      "id": "v1-vi",
+      "label": "v1 Tiếng Việt (Đỏ)",
+      "outputFile": "vn-network-v1-vi.mp4",
+      "frames": 360,
+      "durationSec": 12,
+      "fps": 30,
+      "resolution": "1280x720",
+      "renderSeconds": 40.8,
+      "effectiveFps": 8.8,
+      "fileSizeMb": 4.9
+    },
+    {
+      "id": "v2-en",
+      "label": "v2 English (Cyan)",
+      "outputFile": "vn-network-v2-en.mp4",
+      "frames": 360,
+      "durationSec": 12,
+      "fps": 30,
+      "resolution": "1280x720",
+      "renderSeconds": 40.6,
+      "effectiveFps": 8.9,
+      "fileSizeMb": 4.77
+    }
+  ]
+}

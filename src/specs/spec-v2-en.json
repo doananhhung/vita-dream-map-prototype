@@ -1,0 +1,104 @@
+{
+  "shotId": "s01-vn-network-en",
+  "mode": "programmatic",
+  "templateId": "geo-zoom-network-v1",
+  "language": "en",
+  "durationSec": 12,
+  "fps": 30,
+  "width": 1280,
+  "height": 720,
+  "brandTokensRef": "brand:vinsmart-future/global-cyan",
+  "theme": {
+    "brandName": "VINSMART FUTURE",
+    "headline": "Intelligent Data Connectivity Network",
+    "subtitle": "Nationwide Coverage • Zero-Credit JSON Variant Render",
+    "primaryGlow": "#00d4ff",
+    "secondaryGlow": "#38bdf8",
+    "borderColor": "#e0f2fe",
+    "labelColor": "#f8fafc",
+    "nodeColor": "#bae6fd",
+    "islandColor": "#7dd3fc"
+  },
+  "camera": {
+    "fromZoom": 5.38,
+    "toZoom": 5.8,
+    "fromCenter": [108.4, 15.1],
+    "toCenter": [107.8, 15.15],
+    "fromTiltDeg": 22,
+    "toTiltDeg": 8
+  },
+  "pins": [
+    {
+      "id": "hanoi",
+      "label": "HANOI",
+      "coord": [105.85, 21.03],
+      "appearAtSec": 0,
+      "isHub": true,
+      "enabled": true,
+      "labelOffset": [-86, 4],
+      "align": "right"
+    },
+    {
+      "id": "halong",
+      "label": "HA LONG BAY",
+      "coord": [107.18, 20.91],
+      "appearAtSec": 0,
+      "isHub": false,
+      "enabled": true,
+      "labelOffset": [84, -14],
+      "align": "left"
+    },
+    {
+      "id": "danang",
+      "label": "DA NANG",
+      "coord": [108.21, 16.05],
+      "appearAtSec": 0,
+      "isHub": true,
+      "enabled": true,
+      "labelOffset": [-74, 8],
+      "align": "right"
+    },
+    {
+      "id": "nhatrang",
+      "label": "NHA TRANG",
+      "coord": [109.19, 12.24],
+      "appearAtSec": 0,
+      "isHub": false,
+      "enabled": true,
+      "labelOffset": [76, 6],
+      "align": "left"
+    },
+    {
+      "id": "hcmc",
+      "label": "HO CHI MINH CITY",
+      "coord": [106.7, 10.78],
+      "appearAtSec": 0,
+      "isHub": true,
+      "enabled": true,
+      "labelOffset": [-86, 6],
+      "align": "right"
+    }
+  ],
+  "edges": [
+    { "from": "hanoi", "to": "halong", "primary": false },
+    { "from": "hanoi", "to": "danang", "primary": true },
+    { "from": "danang", "to": "nhatrang", "primary": true },
+    { "from": "nhatrang", "to": "hcmc", "primary": true },
+    { "from": "danang", "to": "hcmc", "primary": false }
+  ],
+  "archipelagos": {
+    "enabled": true,
+    "hoangSaLabel": "HOANG SA (PARACEL)",
+    "hoangSaSub": "Vietnam",
+    "hoangSaOffset": [52, -26],
+    "truongSaLabel": "TRUONG SA (SPRATLY)",
+    "truongSaSub": "Vietnam",
+    "truongSaOffset": [62, 22]
+  },
+  "aiLabel": {
+    "enabled": true,
+    "text": "Code-rendered graphic • Law 134/2025/QH15"
+  },
+  "showProvinceBorders": true,
+  "showNetworkMesh": true
+}

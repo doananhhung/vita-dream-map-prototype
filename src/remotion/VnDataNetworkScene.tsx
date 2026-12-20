@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import '@fontsource/be-vietnam-pro/400.css';
 import '@fontsource/be-vietnam-pro/500.css';
 import '@fontsource/be-vietnam-pro/600.css';
@@ -8,7 +8,8 @@ import '@fontsource/jetbrains-mono/700.css';
 import {
   AbsoluteFill,
   Easing,
-  Img,
+  continueRender,
+  delayRender,
   interpolate,
   staticFile,
   useCurrentFrame,
@@ -17,9 +18,7 @@ import {
 import { ShotSpec } from '../specs/types';
 import {
   BASEMAP_META,
-  COMBINED_MAINLAND_PATH,
   HOANG_SA_ISLET_POINTS,
-  MAINLAND_PATHS,
   MESH_EDGES,
   MESH_NODES,
   TRUONG_SA_ISLET_POINTS,
@@ -46,6 +45,42 @@ const FONT_STACK =
 const MONO_STACK =
   '"JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
 
+// Constant small tilted canvas size (1.53 MP) covers the full 1280x720 viewport even at 24deg tilt.
+// Eliminates Chrome 16,384px texture cache limits, blank tiles, and SVG blur stalls completely.
+const PLANE_W = 1600;
+const PLANE_H = 960;
+
+// Pre-compute numeric province ring arrays once in BASEMAP_META pixel space for ultra-fast Canvas rendering
+const PROVINCE_RINGS_PX: Array<Array<[number, number]>> = [];
+for (const p of VN_GEO.provinces) {
+  for (const ring of p.rings) {
+    if (ring.length < 3) continue;
+    PROVINCE_RINGS_PX.push(
+      ring.map(([lon, lat]) => geoToMapPx(lon, lat, BASEMAP_META)),
+    );
+  }
+}
+
+const WORLD_PX_W =
+  BASEMAP_META.width / (BASEMAP_META.boundsMerc.xMax - BASEMAP_META.boundsMerc.xMin);
+const WORLD_PX_H =
+  BASEMAP_META.height / (BASEMAP_META.boundsMerc.yMax - BASEMAP_META.boundsMerc.yMin);
+const WORLD_LEFT = -BASEMAP_META.boundsMerc.xMin * WORLD_PX_W;
+const WORLD_TOP = -BASEMAP_META.boundsMerc.yMin * WORLD_PX_H;
+
+function buildPath2D(rings: Array<Array<[number, number]>>): Path2D | null {
+  if (typeof Path2D === 'undefined') return null;
+  const path = new Path2D();
+  for (const ring of rings) {
+    for (let i = 0; i < ring.length; i++) {
+      if (i === 0) path.moveTo(ring[i][0], ring[i][1]);
+      else path.lineTo(ring[i][0], ring[i][1]);
+    }
+    path.closePath();
+  }
+  return path;
+}
+
 function curveControlPoint(
   x1: number,
   y1: number,
@@ -58,9 +93,7 @@ function curveControlPoint(
   const dx = x2 - x1;
   const dy = y2 - y1;
   const len = Math.hypot(dx, dy) || 1;
-  const nx = -dy / len;
-  const ny = dx / len;
-  return [mx + nx * bend, my + ny * bend];
+  return [mx + (-dy / len) * bend, my + (dx / len) * bend];
 }
 
 function quadBezierPoint(
@@ -79,6 +112,41 @@ function quadBezierPoint(
   ];
 }
 
+function createFeatheredImage(img: HTMLImageElement): HTMLCanvasElement {
+  const c = document.createElement('canvas');
+  c.width = img.naturalWidth || BASEMAP_META.width;
+  c.height = img.naturalHeight || BASEMAP_META.height;
+  const ctx = c.getContext('2d');
+  if (!ctx) return c;
+  ctx.drawImage(img, 0, 0, c.width, c.height);
+
+  // Soft edge feather baked once into offscreen canvas so blending over the world map has 0 seam & 0 per-frame cost
+  ctx.globalCompositeOperation = 'destination-in';
+  const gx = ctx.createLinearGradient(0, 0, c.width, 0);
+  gx.addColorStop(0, 'rgba(0,0,0,0)');
+  gx.addColorStop(0.12, 'rgba(0,0,0,1)');
+  gx.addColorStop(0.88, 'rgba(0,0,0,1)');
+  gx.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = gx;
+  ctx.fillRect(0, 0, c.width, c.height);
+
+  const gy = ctx.createLinearGradient(0, 0, 0, c.height);
+  gy.addColorStop(0, 'rgba(0,0,0,0)');
+  gy.addColorStop(0.12, 'rgba(0,0,0,1)');
+  gy.addColorStop(0.88, 'rgba(0,0,0,1)');
+  gy.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = gy;
+  ctx.fillRect(0, 0, c.width, c.height);
+
+  ctx.globalCompositeOperation = 'source-over';
+  return c;
+}
+
+interface LoadedRasters {
+  world: HTMLImageElement | null;
+  regional: HTMLCanvasElement | HTMLImageElement | null;
+}
+
 export const VnDataNetworkScene: React.FC<VnDataNetworkProps> = ({
   spec,
   basemapSrc,
@@ -87,21 +155,79 @@ export const VnDataNetworkScene: React.FC<VnDataNetworkProps> = ({
   const frame = useCurrentFrame();
   const { fps, width, height, durationInFrames } = useVideoConfig();
   const timeSec = frame / fps;
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  // Derive starting zoom from intuitive startDistanceKm when present
+  const resolvedBasemapSrc = basemapSrc ?? staticFile('data/basemap-dark.jpg');
+  const resolvedWorldSrc = worldBasemapSrc ?? staticFile('data/world-dark.jpg');
+
+  const [rasters, setRasters] = useState<LoadedRasters>({
+    world: null,
+    regional: null,
+  });
+
+  // Load both satellite rasters once and block Remotion CLI frames until ready
+  useEffect(() => {
+    let active = true;
+    const handle = delayRender('Loading satellite basemaps');
+
+    const loadImg = (src: string) =>
+      new Promise<HTMLImageElement>((resolve, reject) => {
+        const img = new Image();
+        img.decoding = 'async';
+        img.onload = () => resolve(img);
+        img.onerror = (e) => reject(e);
+        img.src = src;
+      });
+
+    Promise.allSettled([loadImg(resolvedWorldSrc), loadImg(resolvedBasemapSrc)])
+      .then(([wRes, rRes]) => {
+        if (!active) return;
+        const world = wRes.status === 'fulfilled' ? wRes.value : null;
+        const regionalRaw = rRes.status === 'fulfilled' ? rRes.value : null;
+        const regional = regionalRaw ? createFeatheredImage(regionalRaw) : null;
+        setRasters({ world, regional });
+      })
+      .finally(() => {
+        continueRender(handle);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [resolvedWorldSrc, resolvedBasemapSrc]);
+
+  const combinedPath2D = useMemo(() => buildPath2D(PROVINCE_RINGS_PX), []);
+  const hoangSaAnchorPx = useMemo(
+    () =>
+      geoToMapPx(
+        VN_GEO.archipelagos.hoangSa.anchor[0],
+        VN_GEO.archipelagos.hoangSa.anchor[1],
+        BASEMAP_META,
+      ),
+    [],
+  );
+  const truongSaAnchorPx = useMemo(
+    () =>
+      geoToMapPx(
+        VN_GEO.archipelagos.truongSa.anchor[0],
+        VN_GEO.archipelagos.truongSa.anchor[1],
+        BASEMAP_META,
+      ),
+    [],
+  );
+
+  // Camera math
   const effectiveFromZoom =
     typeof spec.camera.startDistanceKm === 'number'
       ? distanceKmToZoom(spec.camera.startDistanceKm)
       : spec.camera.fromZoom;
 
-  // Ease tilt down gently when far from Earth so orbital views stay clean with zero horizon gap
   const tiltDistanceFactor = interpolate(effectiveFromZoom, [1.85, 4.4], [0.18, 1], {
     extrapolateLeft: 'clamp',
     extrapolateRight: 'clamp',
   });
   const effectiveFromTiltDeg = spec.camera.fromTiltDeg * tiltDistanceFactor;
 
-  // Balanced cinematic dive curve (0s -> 9.0s), plus subtle alive drift to endframe (9.0s -> 12s)
   const zoomProgress = interpolate(frame, [0, Math.round(fps * 9.0)], [0, 1], {
     extrapolateLeft: 'clamp',
     extrapolateRight: 'clamp',
@@ -118,11 +244,7 @@ export const VnDataNetworkScene: React.FC<VnDataNetworkProps> = ({
     interpolate(zoomProgress, [0, 1], [effectiveFromZoom, spec.camera.toZoom]) +
     driftProgress * 0.08;
   const tiltDeg =
-    interpolate(
-      zoomProgress,
-      [0, 1],
-      [effectiveFromTiltDeg, spec.camera.toTiltDeg],
-    ) -
+    interpolate(zoomProgress, [0, 1], [effectiveFromTiltDeg, spec.camera.toTiltDeg]) -
     driftProgress * 1.4;
 
   const camLon = interpolate(
@@ -141,55 +263,305 @@ export const VnDataNetworkScene: React.FC<VnDataNetworkProps> = ({
   const labelZoomFactor = Math.max(0.68, Math.min(1.16, scale / toScale));
   const [camMx, camMy] = geoToMapPx(camLon, camLat, BASEMAP_META);
 
-  // Present right from frame 0 so labels zoom and track with the map continuously
-  const introOpacity = interpolate(frame, [0, 6], [0.85, 1], {
+  const regionalOpacity = interpolate(zoom, [2.75, 3.85], [0, 1], {
     extrapolateLeft: 'clamp',
     extrapolateRight: 'clamp',
   });
-  const meshReveal = 1;
-  const arcReveal = 1;
-  const islandReveal = 1;
-  const hudReveal = 1;
-
-  // Transform origin stays fixed at map center -> exact match with mapPxToScreen()
-  const mapTransform = `translate(-50%, -50%) perspective(${PERSPECTIVE_PX}px) rotateX(${tiltDeg}deg) scale(${scale}) translate(${BASEMAP_META.width / 2 - camMx}px, ${BASEMAP_META.height / 2 - camMy}px)`;
+  const countryLabelOpacity = interpolate(zoom, [3.15, 3.9], [1, 0], {
+    extrapolateLeft: 'clamp',
+    extrapolateRight: 'clamp',
+  });
+  const detailLabelsOpacity = interpolate(zoom, [3.45, 4.15], [0, 1], {
+    extrapolateLeft: 'clamp',
+    extrapolateRight: 'clamp',
+  });
 
   const activePins = spec.pins.filter((p) => p.enabled !== false);
   const pinById = new Map(activePins.map((p) => [p.id, p]));
 
+  // Draw the entire 2.5D map plane (world wrap + feathered regional + borders + clipped mesh + islands + arcs)
+  // onto ONE fixed 1600x960 Canvas 2D surface -> zero GPU tile thrashing, silky 30-60fps live playback.
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.fillStyle = '#050c17';
+    ctx.fillRect(0, 0, PLANE_W, PLANE_H);
+
+    // Map pixel space -> centered 1600x960 plane coordinates
+    ctx.save();
+    ctx.translate(PLANE_W / 2, PLANE_H / 2);
+    ctx.scale(scale, scale);
+    ctx.translate(-camMx, -camMy);
+
+    // 1. Global world basemap (seamless horizontal wrap, only drawn when visible)
+    if (rasters.world && regionalOpacity < 0.999) {
+      const worldLeftOnScreen = (WORLD_LEFT - camMx) * scale + PLANE_W / 2;
+      const worldDrawW = WORLD_PX_W * scale;
+      // Draw only wrap copies that actually intersect [0..PLANE_W]
+      const minWrap = Math.floor((-worldLeftOnScreen) / worldDrawW);
+      const maxWrap = Math.floor((PLANE_W - worldLeftOnScreen) / worldDrawW);
+      for (let w = minWrap; w <= maxWrap; w++) {
+        ctx.drawImage(
+          rasters.world,
+          WORLD_LEFT + w * WORLD_PX_W,
+          WORLD_TOP,
+          WORLD_PX_W + 1.5 / Math.max(0.05, scale),
+          WORLD_PX_H,
+        );
+      }
+    }
+
+    // 2. High-detail Vietnam / Southeast Asia regional basemap (softly feathered edges)
+    if (rasters.regional && regionalOpacity > 0.005) {
+      ctx.globalAlpha = regionalOpacity;
+      ctx.drawImage(rasters.regional, 0, 0, BASEMAP_META.width, BASEMAP_META.height);
+      ctx.globalAlpha = 1;
+    }
+
+    // 3. Soft outer Vietnam national glow (multi-pass crisp vector strokes, NO slow Gaussian blur filter)
+    if (combinedPath2D) {
+      const invS = 1 / Math.max(0.15, scale);
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
+
+      // Faint brand tint inside Vietnam territory
+      ctx.fillStyle = spec.theme.primaryGlow;
+      ctx.globalAlpha = 0.09;
+      ctx.fill(combinedPath2D);
+      ctx.globalAlpha = 1;
+
+      // Exterior soft glow stroke (drawn thick first, then interior gets overlaid below)
+      ctx.strokeStyle = spec.theme.borderColor;
+      ctx.lineWidth = Math.min(18, 6.5 * invS);
+      ctx.globalAlpha = 0.14;
+      ctx.stroke(combinedPath2D);
+
+      ctx.lineWidth = Math.min(9, 3.0 * invS);
+      ctx.globalAlpha = 0.34;
+      ctx.stroke(combinedPath2D);
+
+      ctx.lineWidth = Math.min(4.5, 1.55 * invS);
+      ctx.globalAlpha = 0.92;
+      ctx.stroke(combinedPath2D);
+      ctx.globalAlpha = 1;
+
+      // Repaint clean satellite inside mainland so internal province strokes disappear when toggled off
+      ctx.save();
+      ctx.clip(combinedPath2D);
+      if (rasters.world && regionalOpacity < 0.999) {
+        ctx.drawImage(rasters.world, WORLD_LEFT, WORLD_TOP, WORLD_PX_W, WORLD_PX_H);
+      }
+      if (rasters.regional && regionalOpacity > 0.005) {
+        ctx.globalAlpha = regionalOpacity;
+        ctx.drawImage(rasters.regional, 0, 0, BASEMAP_META.width, BASEMAP_META.height);
+        ctx.globalAlpha = 1;
+      }
+      ctx.fillStyle = spec.theme.primaryGlow;
+      ctx.globalAlpha = 0.08;
+      ctx.fill(combinedPath2D);
+      ctx.restore();
+
+      // 4. Optional 63 internal province borders (crisp amber dashed lines)
+      if (spec.showProvinceBorders && zoom >= 2.8) {
+        ctx.save();
+        ctx.strokeStyle = '#fbbf24';
+        ctx.lineWidth = Math.min(3.0, 1.05 * invS);
+        ctx.globalAlpha = Math.min(0.68, interpolate(zoom, [2.8, 4.0], [0.2, 0.68]));
+        ctx.setLineDash([4 * invS, 3 * invS]);
+        ctx.stroke(combinedPath2D);
+        ctx.restore();
+      }
+
+      // 5. Data network mesh strictly clipped inside Vietnam mainland
+      if (spec.showNetworkMesh) {
+        ctx.save();
+        ctx.clip(combinedPath2D);
+
+        ctx.strokeStyle = spec.theme.nodeColor;
+        ctx.lineWidth = Math.min(2.2, 0.72 * invS);
+        ctx.globalAlpha = 0.42;
+        ctx.beginPath();
+        for (const e of MESH_EDGES) {
+          ctx.moveTo(e.x1, e.y1);
+          ctx.lineTo(e.x2, e.y2);
+        }
+        ctx.stroke();
+
+        ctx.fillStyle = '#ffffff';
+        for (const n of MESH_NODES) {
+          const pulse = 0.6 + 0.4 * Math.sin(timeSec * 3.1 + n.phase);
+          ctx.globalAlpha = 0.5 + 0.45 * pulse;
+          ctx.beginPath();
+          ctx.arc(n.x, n.y, n.r * (0.85 + 0.25 * pulse), 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.restore();
+      }
+    }
+
+    // 6. Hoang Sa & Truong Sa sovereignty islets + halos + dashed links
+    const invS = 1 / Math.max(0.2, scale);
+    const daNangGeo = pinById.get('danang')?.coord ?? [108.21, 16.05];
+    const nhaTrangGeo = pinById.get('nhatrang')?.coord ?? [109.19, 12.24];
+    const daNangPx = geoToMapPx(daNangGeo[0], daNangGeo[1], BASEMAP_META);
+    const nhaTrangPx = geoToMapPx(nhaTrangGeo[0], nhaTrangGeo[1], BASEMAP_META);
+
+    // Subtle soft halos
+    const drawHalo = (cx: number, cy: number, rx: number, ry: number) => {
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.scale(rx, ry);
+      const grad = ctx.createRadialGradient(0, 0, 0, 0, 0, 1);
+      grad.addColorStop(0, spec.theme.islandColor);
+      grad.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.globalAlpha = 0.22;
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(0, 0, 1, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+
+      ctx.save();
+      ctx.strokeStyle = spec.theme.islandColor;
+      ctx.lineWidth = 1.05 * invS;
+      ctx.globalAlpha = 0.58;
+      ctx.setLineDash([4.5 * invS, 4.5 * invS]);
+      ctx.beginPath();
+      ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    };
+    drawHalo(hoangSaAnchorPx[0], hoangSaAnchorPx[1], 50, 38);
+    drawHalo(truongSaAnchorPx[0], truongSaAnchorPx[1], 98, 68);
+
+    // Dashed sovereignty connectors
+    ctx.save();
+    ctx.strokeStyle = spec.theme.islandColor;
+    ctx.lineWidth = 0.95 * invS;
+    ctx.globalAlpha = 0.42;
+    ctx.setLineDash([4 * invS, 5 * invS]);
+    ctx.beginPath();
+    ctx.moveTo(daNangPx[0], daNangPx[1]);
+    ctx.lineTo(hoangSaAnchorPx[0], hoangSaAnchorPx[1]);
+    ctx.moveTo(nhaTrangPx[0], nhaTrangPx[1]);
+    ctx.lineTo(truongSaAnchorPx[0], truongSaAnchorPx[1]);
+    ctx.stroke();
+    ctx.restore();
+
+    // Islet dots (softly scale alpha when zoomed far out so Vietnam beacon stays clean)
+    const isletFade = Math.max(0.32, regionalOpacity);
+    ctx.fillStyle = '#ffffff';
+    ctx.globalAlpha = 0.9 * isletFade;
+    for (const it of HOANG_SA_ISLET_POINTS) {
+      ctx.beginPath();
+      ctx.arc(it.px[0], it.px[1], Math.min(8, Math.max(2.0, 2.2 * invS)), 0, Math.PI * 2);
+      ctx.fill();
+    }
+    for (let i = 0; i < TRUONG_SA_ISLET_POINTS.length; i++) {
+      const it = TRUONG_SA_ISLET_POINTS[i];
+      ctx.fillStyle = i % 5 === 0 ? '#ffffff' : spec.theme.islandColor;
+      ctx.globalAlpha = (i % 5 === 0 ? 0.92 : 0.72) * isletFade;
+      ctx.beginPath();
+      ctx.arc(
+        it.px[0],
+        it.px[1],
+        Math.min(7, i % 5 === 0 ? 2.1 * invS : 1.3 * invS),
+        0,
+        Math.PI * 2,
+      );
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+
+    // 7. Animated primary backbone arcs + traveling data packets (multi-pass glow, zero SVG blur!)
+    for (let idx = 0; idx < spec.edges.length; idx++) {
+      const edge = spec.edges[idx];
+      const a = pinById.get(edge.from);
+      const b = pinById.get(edge.to);
+      if (!a || !b) continue;
+      const [x1, y1] = geoToMapPx(a.coord[0], a.coord[1], BASEMAP_META);
+      const [x2, y2] = geoToMapPx(b.coord[0], b.coord[1], BASEMAP_META);
+      const bend = edge.primary
+        ? edge.from === 'hanoi'
+          ? 28
+          : edge.from === 'danang'
+            ? 14
+            : 10
+        : -22;
+      const [cx, cy] = curveControlPoint(x1, y1, x2, y2, bend);
+
+      // Soft outer glow stroke
+      ctx.strokeStyle = edge.primary
+        ? spec.theme.primaryGlow
+        : spec.theme.secondaryGlow;
+      ctx.lineCap = 'round';
+      ctx.lineWidth = (edge.primary ? 9 : 5) * invS;
+      ctx.globalAlpha = edge.primary ? 0.22 : 0.14;
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.quadraticCurveTo(cx, cy, x2, y2);
+      ctx.stroke();
+
+      // Core colored arc
+      ctx.lineWidth = (edge.primary ? 2.8 : 1.6) * invS;
+      ctx.globalAlpha = edge.primary ? 0.94 : 0.68;
+      ctx.stroke();
+
+      // Animated dashed pulse overlay
+      ctx.save();
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = (edge.primary ? 1.05 : 0.65) * invS;
+      ctx.globalAlpha = 0.68;
+      ctx.setLineDash([10 * invS, 18 * invS]);
+      ctx.lineDashOffset = -timeSec * 36 * invS;
+      ctx.stroke();
+      ctx.restore();
+
+      // Moving white packet dot
+      const packetT = (((timeSec * 0.42 + idx * 0.27) % 1) + 1) % 1;
+      const [px, py] = quadBezierPoint(packetT, x1, y1, cx, cy, x2, y2);
+      ctx.fillStyle = '#ffffff';
+      ctx.globalAlpha = 0.95;
+      ctx.beginPath();
+      ctx.arc(px, py, (edge.primary ? 3.5 : 2.3) * invS, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.restore();
+  }, [
+    rasters,
+    combinedPath2D,
+    hoangSaAnchorPx,
+    truongSaAnchorPx,
+    scale,
+    camMx,
+    camMy,
+    zoom,
+    regionalOpacity,
+    spec,
+    timeSec,
+    pinById,
+  ]);
+
+  // Project pins & archipelago labels cleanly into 2D screen space (matching CSS perspective rotateX on the 1600x960 canvas)
   const projectedPins = activePins.map((pin) => {
     const [mx, my] = geoToMapPx(pin.coord[0], pin.coord[1], BASEMAP_META);
-    const scr = mapPxToScreen(
-      mx,
-      my,
-      camMx,
-      camMy,
-      scale,
-      tiltDeg,
-      width,
-      height,
-    );
+    const scr = mapPxToScreen(mx, my, camMx, camMy, scale, tiltDeg, width, height);
     const reveal =
       pin.appearAtSec <= 0
         ? 1
-        : interpolate(
-            timeSec,
-            [pin.appearAtSec, pin.appearAtSec + 0.55],
-            [0, 1],
-            {
-              extrapolateLeft: 'clamp',
-              extrapolateRight: 'clamp',
-              easing: Easing.out(Easing.cubic),
-            },
-          );
-    return { ...pin, mx, my, scr, reveal };
+        : interpolate(timeSec, [pin.appearAtSec, pin.appearAtSec + 0.55], [0, 1], {
+            extrapolateLeft: 'clamp',
+            extrapolateRight: 'clamp',
+            easing: Easing.out(Easing.cubic),
+          });
+    return { ...pin, scr, reveal };
   });
 
-  const hoangSaAnchorPx = geoToMapPx(
-    VN_GEO.archipelagos.hoangSa.anchor[0],
-    VN_GEO.archipelagos.hoangSa.anchor[1],
-    BASEMAP_META,
-  );
   const hoangSaScr = mapPxToScreen(
     hoangSaAnchorPx[0],
     hoangSaAnchorPx[1],
@@ -199,12 +571,6 @@ export const VnDataNetworkScene: React.FC<VnDataNetworkProps> = ({
     tiltDeg,
     width,
     height,
-  );
-
-  const truongSaAnchorPx = geoToMapPx(
-    VN_GEO.archipelagos.truongSa.anchor[0],
-    VN_GEO.archipelagos.truongSa.anchor[1],
-    BASEMAP_META,
   );
   const truongSaScr = mapPxToScreen(
     truongSaAnchorPx[0],
@@ -216,38 +582,6 @@ export const VnDataNetworkScene: React.FC<VnDataNetworkProps> = ({
     width,
     height,
   );
-
-  // Subtle sovereignty reference anchors (Da Nang -> Hoang Sa, Nha Trang -> Truong Sa)
-  const daNangGeo = pinById.get('danang')?.coord ?? [108.21, 16.05];
-  const nhaTrangGeo = pinById.get('nhatrang')?.coord ?? [109.19, 12.24];
-  const daNangPx = geoToMapPx(daNangGeo[0], daNangGeo[1], BASEMAP_META);
-  const nhaTrangPx = geoToMapPx(nhaTrangGeo[0], nhaTrangGeo[1], BASEMAP_META);
-
-  const resolvedBasemapSrc = basemapSrc ?? staticFile('data/basemap-dark.jpg');
-  const resolvedWorldSrc = worldBasemapSrc ?? staticFile('data/world-dark.jpg');
-
-  // Exact placement of the global z=3 Web Mercator world image behind the regional z=6 Vietnam tile
-  const { xMin, xMax, yMin, yMax } = BASEMAP_META.boundsMerc;
-  const worldPxW = BASEMAP_META.width / (xMax - xMin);
-  const worldPxH = BASEMAP_META.height / (yMax - yMin);
-  const worldLeft = -xMin * worldPxW;
-  const worldTop = -yMin * worldPxH;
-
-  // Cross-fade regional high-res basemap smoothly onto the global layer
-  const regionalOpacity = interpolate(zoom, [2.75, 3.85], [0, 1], {
-    extrapolateLeft: 'clamp',
-    extrapolateRight: 'clamp',
-  });
-
-  // When far away from Earth, show a single clean VIETNAM beacon that cross-fades into the 5 city labels
-  const countryLabelOpacity = interpolate(zoom, [3.15, 3.9], [1, 0], {
-    extrapolateLeft: 'clamp',
-    extrapolateRight: 'clamp',
-  });
-  const detailLabelsOpacity = interpolate(zoom, [3.45, 4.15], [0, 1], {
-    extrapolateLeft: 'clamp',
-    extrapolateRight: 'clamp',
-  });
   const vnBeaconPx = geoToMapPx(107.6, 15.8, BASEMAP_META);
   const vnBeaconScr = mapPxToScreen(
     vnBeaconPx[0],
@@ -260,6 +594,11 @@ export const VnDataNetworkScene: React.FC<VnDataNetworkProps> = ({
     height,
   );
 
+  const introOpacity = interpolate(frame, [0, 6], [0.85, 1], {
+    extrapolateLeft: 'clamp',
+    extrapolateRight: 'clamp',
+  });
+
   return (
     <AbsoluteFill
       style={{
@@ -269,321 +608,32 @@ export const VnDataNetworkScene: React.FC<VnDataNetworkProps> = ({
         opacity: introOpacity,
       }}
     >
-      {/* 2.5D Tilted World Plane (Global Raster + Regional High-Res Raster + Vector GeoJSON clipped strictly to Vietnam) */}
-      <div
+      {/* Single constant-size 1600x960 Canvas 2D plane tilted in 2.5D perspective */}
+      <canvas
+        ref={canvasRef}
+        width={PLANE_W}
+        height={PLANE_H}
         style={{
           position: 'absolute',
           left: '50%',
           top: '50%',
-          width: BASEMAP_META.width,
-          height: BASEMAP_META.height,
+          width: PLANE_W,
+          height: PLANE_H,
           transformOrigin: 'center center',
-          transform: mapTransform,
+          transform: `translate(-50%, -50%) perspective(${PERSPECTIVE_PX}px) rotateX(${tiltDeg}deg)`,
           willChange: 'transform',
+          display: 'block',
         }}
-      >
-        {/* Seamless horizontal world wrap so even 12,000 km zoom shows zero side edges */}
-        {[-1, 0, 1].map((wrapIdx) => (
-          <Img
-            key={`world-${wrapIdx}`}
-            src={resolvedWorldSrc}
-            style={{
-              position: 'absolute',
-              left: worldLeft + wrapIdx * worldPxW,
-              top: worldTop,
-              width: worldPxW,
-              height: worldPxH,
-              maxWidth: 'none',
-              display: 'block',
-              filter: 'contrast(1.08) brightness(0.92)',
-              pointerEvents: 'none',
-            }}
-          />
-        ))}
+      />
 
-        {/* Regional high-detail Southeast Asia / Vietnam raster with feathered edges */}
-        <Img
-          src={resolvedBasemapSrc}
-          style={{
-            position: 'absolute',
-            left: 0,
-            top: 0,
-            width: BASEMAP_META.width,
-            height: BASEMAP_META.height,
-            display: 'block',
-            opacity: regionalOpacity,
-            filter: 'contrast(1.08) brightness(0.92)',
-            WebkitMaskImage:
-              'radial-gradient(ellipse 92% 92% at 50% 50%, rgba(0,0,0,1) 62%, rgba(0,0,0,0) 100%)',
-            maskImage:
-              'radial-gradient(ellipse 92% 92% at 50% 50%, rgba(0,0,0,1) 62%, rgba(0,0,0,0) 100%)',
-          }}
-        />
-
-        <svg
-          width={BASEMAP_META.width}
-          height={BASEMAP_META.height}
-          viewBox={`0 0 ${BASEMAP_META.width} ${BASEMAP_META.height}`}
-          style={{
-            position: 'absolute',
-            inset: 0,
-            overflow: 'visible',
-          }}
-        >
-          <defs>
-            <clipPath id="vn-mainland-clip">
-              <path d={COMBINED_MAINLAND_PATH} />
-            </clipPath>
-            {/* Masks out interior province seams so the outer national border stays clean when province borders are toggled off */}
-            <mask
-              id="vn-outer-only-mask"
-              maskUnits="userSpaceOnUse"
-              x="0"
-              y="0"
-              width={BASEMAP_META.width}
-              height={BASEMAP_META.height}
-            >
-              <rect
-                x="0"
-                y="0"
-                width={BASEMAP_META.width}
-                height={BASEMAP_META.height}
-                fill="white"
-              />
-              <path
-                d={COMBINED_MAINLAND_PATH}
-                fill="black"
-                stroke="black"
-                strokeWidth="1.2"
-                strokeLinejoin="round"
-              />
-            </mask>
-            <filter id="glow-primary" x="-40%" y="-40%" width="180%" height="180%">
-              <feGaussianBlur stdDeviation="5" result="blur" />
-              <feMerge>
-                <feMergeNode in="blur" />
-                <feMergeNode in="SourceGraphic" />
-              </feMerge>
-            </filter>
-            <filter id="glow-border" x="-20%" y="-20%" width="140%" height="140%">
-              <feGaussianBlur stdDeviation="3.2" result="blur" />
-              <feMerge>
-                <feMergeNode in="blur" />
-                <feMergeNode in="SourceGraphic" />
-              </feMerge>
-            </filter>
-            <radialGradient id="island-halo" cx="50%" cy="50%" r="50%">
-              <stop offset="0%" stopColor={spec.theme.islandColor} stopOpacity="0.28" />
-              <stop offset="100%" stopColor={spec.theme.islandColor} stopOpacity="0" />
-            </radialGradient>
-          </defs>
-
-          {/* Subtle dark tint fill inside Vietnam mainland to make glowing mesh pop */}
-          <path
-            d={COMBINED_MAINLAND_PATH}
-            fill={spec.theme.primaryGlow}
-            fillOpacity={0.07 * meshReveal}
-          />
-
-          {/* Internal 63 province borders (clearly distinct when toggled on/off) */}
-          {spec.showProvinceBorders && (
-            <g opacity={0.95}>
-              {MAINLAND_PATHS.map((d, i) => (
-                <path
-                  key={`prov-${i}`}
-                  d={d}
-                  fill="none"
-                  stroke="#fbbf24"
-                  strokeWidth={1.15}
-                  strokeOpacity={0.62}
-                  strokeDasharray="3.5 2.5"
-                />
-              ))}
-            </g>
-          )}
-
-          {/* Data Network Mesh STRICTLY clipped inside Vietnam's official mainland polygon */}
-          {spec.showNetworkMesh && (
-            <g clipPath="url(#vn-mainland-clip)" opacity={meshReveal}>
-              {MESH_EDGES.map((e, i) => (
-                <line
-                  key={`me-${i}`}
-                  x1={e.x1}
-                  y1={e.y1}
-                  x2={e.x2}
-                  y2={e.y2}
-                  stroke={spec.theme.nodeColor}
-                  strokeWidth={0.75}
-                  strokeOpacity={0.42}
-                />
-              ))}
-              {MESH_NODES.map((n, i) => {
-                const pulse = 0.6 + 0.4 * Math.sin(timeSec * 3.1 + n.phase);
-                return (
-                  <circle
-                    key={`mn-${i}`}
-                    cx={n.x}
-                    cy={n.y}
-                    r={n.r * (0.85 + 0.25 * pulse)}
-                    fill="#ffffff"
-                    fillOpacity={0.5 + 0.45 * pulse}
-                  />
-                );
-              })}
-            </g>
-          )}
-
-          {/* Pure outer Vietnam national border ONLY (interior province seams masked out) */}
-          <g mask="url(#vn-outer-only-mask)" filter="url(#glow-border)">
-            <path
-              d={COMBINED_MAINLAND_PATH}
-              fill="none"
-              stroke={spec.theme.borderColor}
-              strokeWidth={4.2}
-              strokeOpacity={0.92}
-              strokeLinejoin="round"
-            />
-          </g>
-
-          {/* Hoang Sa & Truong Sa sovereignty islets (from official GeoJSON) */}
-          <g opacity={islandReveal}>
-            {/* Subtle halos around both archipelagos */}
-            <ellipse
-              cx={hoangSaAnchorPx[0]}
-              cy={hoangSaAnchorPx[1]}
-              rx={50}
-              ry={38}
-              fill="url(#island-halo)"
-              stroke={spec.theme.islandColor}
-              strokeWidth={1.1}
-              strokeDasharray="4 4"
-              strokeOpacity={0.62}
-            />
-            <ellipse
-              cx={truongSaAnchorPx[0]}
-              cy={truongSaAnchorPx[1]}
-              rx={98}
-              ry={68}
-              fill="url(#island-halo)"
-              stroke={spec.theme.islandColor}
-              strokeWidth={1.1}
-              strokeDasharray="5 5"
-              strokeOpacity={0.55}
-            />
-
-            {/* Dashed sovereignty connection lines */}
-            <line
-              x1={daNangPx[0]}
-              y1={daNangPx[1]}
-              x2={hoangSaAnchorPx[0]}
-              y2={hoangSaAnchorPx[1]}
-              stroke={spec.theme.islandColor}
-              strokeWidth={1.0}
-              strokeDasharray="4 5"
-              strokeOpacity={0.45}
-            />
-            <line
-              x1={nhaTrangPx[0]}
-              y1={nhaTrangPx[1]}
-              x2={truongSaAnchorPx[0]}
-              y2={truongSaAnchorPx[1]}
-              stroke={spec.theme.islandColor}
-              strokeWidth={1.0}
-              strokeDasharray="4 5"
-              strokeOpacity={0.4}
-            />
-
-            {/* Actual GeoJSON islet dots & rings */}
-            {HOANG_SA_ISLET_POINTS.map((it, idx) => (
-              <g key={`hs-${idx}`}>
-                {it.path && (
-                  <path
-                    d={it.path}
-                    fill={spec.theme.islandColor}
-                    fillOpacity={0.85}
-                    stroke="#ffffff"
-                    strokeWidth={0.6}
-                  />
-                )}
-                <circle
-                  cx={it.px[0]}
-                  cy={it.px[1]}
-                  r={2.2}
-                  fill="#ffffff"
-                  fillOpacity={0.9}
-                />
-              </g>
-            ))}
-
-            {TRUONG_SA_ISLET_POINTS.map((it, idx) => (
-              <circle
-                key={`ts-${idx}`}
-                cx={it.px[0]}
-                cy={it.px[1]}
-                r={idx % 5 === 0 ? 2.1 : 1.3}
-                fill={idx % 5 === 0 ? '#ffffff' : spec.theme.islandColor}
-                fillOpacity={idx % 5 === 0 ? 0.92 : 0.72}
-              />
-            ))}
-          </g>
-
-          {/* Animated primary backbone network arcs between enabled hubs */}
-          <g filter="url(#glow-primary)" opacity={arcReveal}>
-            {spec.edges.map((edge, idx) => {
-              const a = pinById.get(edge.from);
-              const b = pinById.get(edge.to);
-              if (!a || !b) return null;
-              const [x1, y1] = geoToMapPx(a.coord[0], a.coord[1], BASEMAP_META);
-              const [x2, y2] = geoToMapPx(b.coord[0], b.coord[1], BASEMAP_META);
-              const bend = edge.primary ? (edge.from === 'hanoi' ? 28 : edge.from === 'danang' ? 14 : 10) : -22;
-              const [cx, cy] = curveControlPoint(x1, y1, x2, y2, bend);
-              const d = `M${x1.toFixed(1)},${y1.toFixed(1)} Q${cx.toFixed(1)},${cy.toFixed(1)} ${x2.toFixed(1)},${y2.toFixed(1)}`;
-              const packetT = ((timeSec * 0.42 + idx * 0.27) % 1 + 1) % 1;
-              const [px, py] = quadBezierPoint(packetT, x1, y1, cx, cy, x2, y2);
-              return (
-                <g key={`edge-${idx}`}>
-                  <path
-                    d={d}
-                    fill="none"
-                    stroke={
-                      edge.primary
-                        ? spec.theme.primaryGlow
-                        : spec.theme.secondaryGlow
-                    }
-                    strokeWidth={edge.primary ? 2.8 : 1.6}
-                    strokeOpacity={edge.primary ? 0.92 : 0.65}
-                    strokeLinecap="round"
-                  />
-                  <path
-                    d={d}
-                    fill="none"
-                    stroke="#ffffff"
-                    strokeWidth={edge.primary ? 1.1 : 0.7}
-                    strokeOpacity={0.68}
-                    strokeDasharray="10 18"
-                    strokeDashoffset={-timeSec * 36}
-                  />
-                  <circle
-                    cx={px}
-                    cy={py}
-                    r={edge.primary ? 3.5 : 2.3}
-                    fill="#ffffff"
-                  />
-                </g>
-              );
-            })}
-          </g>
-        </svg>
-      </div>
-
-      {/* Atmospheric vignette + edge darkening (stays in screen space) */}
+      {/* Atmospheric vignette + edge darkening (screen space) */}
       <div
         style={{
           position: 'absolute',
           inset: 0,
           pointerEvents: 'none',
           background:
-            'radial-gradient(ellipse at 54% 48%, rgba(5,12,23,0) 42%, rgba(4,9,18,0.62) 86%, rgba(3,7,14,0.88) 100%)',
+            'radial-gradient(ellipse at 54% 48%, rgba(5,12,23,0) 42%, rgba(4,9,18,0.58) 86%, rgba(3,7,14,0.86) 100%)',
         }}
       />
       <div
@@ -592,18 +642,17 @@ export const VnDataNetworkScene: React.FC<VnDataNetworkProps> = ({
           inset: 0,
           pointerEvents: 'none',
           background:
-            'linear-gradient(180deg, rgba(4,10,20,0.48) 0%, rgba(4,10,20,0) 18%, rgba(4,10,20,0) 76%, rgba(4,10,20,0.72) 100%)',
+            'linear-gradient(180deg, rgba(4,10,20,0.46) 0%, rgba(4,10,20,0) 18%, rgba(4,10,20,0) 76%, rgba(4,10,20,0.7) 100%)',
         }}
       />
 
-      {/* Razor-sharp 2D Screen-Space Projected Pins, Leader Lines & Vietnamese Labels */}
+      {/* Razor-sharp 2D Screen-Space Pin Anchors & Leader Lines */}
       <svg
         width={width}
         height={height}
         viewBox={`0 0 ${width} ${height}`}
         style={{ position: 'absolute', inset: 0, pointerEvents: 'none' }}
       >
-        {/* Orbital / continental radar beacon for Vietnam when zoomed far out */}
         {countryLabelOpacity > 0.01 && (
           <g opacity={countryLabelOpacity}>
             <circle
@@ -626,80 +675,67 @@ export const VnDataNetworkScene: React.FC<VnDataNetworkProps> = ({
           </g>
         )}
 
-        {/* City pin anchors & leader lines (fade in cleanly once Vietnam has room) */}
         <g opacity={detailLabelsOpacity}>
           {projectedPins.map((p) => {
-          const pinFactor = labelZoomFactor * Math.max(0.84, Math.min(1.16, p.scr.k));
-          const ox = p.labelOffset[0] * pinFactor;
-          const oy = p.labelOffset[1] * pinFactor;
-          const lx = p.scr.x + ox;
-          const ly = p.scr.y + oy;
-          const elbowX = p.scr.x + ox * 0.55;
-          const pulse = ((timeSec * 0.9 + p.appearAtSec) % 1 + 1) % 1;
-          const hubRadius = (p.isHub ? 5.5 : 4.0) * pinFactor;
-          const ringColor = p.isHub
-            ? spec.theme.primaryGlow
-            : spec.theme.secondaryGlow;
-          return (
-            <g key={`pin-${p.id}`} opacity={p.reveal}>
-              {/* Outer glow halo */}
-              {p.isHub && (
+            const pinFactor = labelZoomFactor * Math.max(0.84, Math.min(1.16, p.scr.k));
+            const ox = p.labelOffset[0] * pinFactor;
+            const oy = p.labelOffset[1] * pinFactor;
+            const lx = p.scr.x + ox;
+            const ly = p.scr.y + oy;
+            const elbowX = p.scr.x + ox * 0.55;
+            const pulse = (((timeSec * 0.9 + p.appearAtSec) % 1) + 1) % 1;
+            const hubRadius = (p.isHub ? 5.5 : 4.0) * pinFactor;
+            const ringColor = p.isHub
+              ? spec.theme.primaryGlow
+              : spec.theme.secondaryGlow;
+            return (
+              <g key={`pin-${p.id}`} opacity={p.reveal}>
+                {p.isHub && (
+                  <circle
+                    cx={p.scr.x}
+                    cy={p.scr.y}
+                    r={(18 + pulse * 14) * pinFactor}
+                    fill={ringColor}
+                    fillOpacity={0.22 * (1 - pulse)}
+                  />
+                )}
+                {p.isHub && (
+                  <circle
+                    cx={p.scr.x}
+                    cy={p.scr.y}
+                    r={12 * pinFactor}
+                    fill={ringColor}
+                    fillOpacity={0.34}
+                  />
+                )}
                 <circle
                   cx={p.scr.x}
                   cy={p.scr.y}
-                  r={(18 + pulse * 14) * pinFactor}
-                  fill={ringColor}
-                  fillOpacity={0.22 * (1 - pulse)}
+                  r={hubRadius + 2.5 * pinFactor}
+                  fill="none"
+                  stroke={ringColor}
+                  strokeWidth={1.6}
+                  strokeOpacity={0.95}
                 />
-              )}
-              {p.isHub && (
-                <circle
-                  cx={p.scr.x}
-                  cy={p.scr.y}
-                  r={12 * pinFactor}
-                  fill={ringColor}
-                  fillOpacity={0.34}
+                <circle cx={p.scr.x} cy={p.scr.y} r={hubRadius * 0.72} fill="#ffffff" />
+                <polyline
+                  points={`${p.scr.x.toFixed(1)},${p.scr.y.toFixed(1)} ${elbowX.toFixed(1)},${ly.toFixed(1)} ${lx.toFixed(1)},${ly.toFixed(1)}`}
+                  fill="none"
+                  stroke="#f8fafc"
+                  strokeWidth={1.25}
+                  strokeOpacity={0.82}
                 />
-              )}
-              <circle
-                cx={p.scr.x}
-                cy={p.scr.y}
-                r={hubRadius + 2.5 * pinFactor}
-                fill="none"
-                stroke={ringColor}
-                strokeWidth={1.6}
-                strokeOpacity={0.95}
-              />
-              <circle cx={p.scr.x} cy={p.scr.y} r={hubRadius * 0.72} fill="#ffffff" />
-
-              {/* Crisp leader line */}
-              <polyline
-                points={`${p.scr.x.toFixed(1)},${p.scr.y.toFixed(1)} ${elbowX.toFixed(1)},${ly.toFixed(1)} ${lx.toFixed(1)},${ly.toFixed(1)}`}
-                fill="none"
-                stroke="#f8fafc"
-                strokeWidth={1.25}
-                strokeOpacity={0.82}
-              />
-              <circle cx={lx} cy={ly} r={2.2 * pinFactor} fill="#f8fafc" />
-            </g>
-          );
-        })}
+                <circle cx={lx} cy={ly} r={2.2 * pinFactor} fill="#f8fafc" />
+              </g>
+            );
+          })}
         </g>
 
-        {/* Archipelago leader lines (scale together with map zoom) */}
         {spec.archipelagos.enabled && (
-          <g opacity={islandReveal * detailLabelsOpacity}>
+          <g opacity={detailLabelsOpacity}>
             {[
-              {
-                scr: hoangSaScr,
-                off: spec.archipelagos.hoangSaOffset,
-                key: 'hs',
-              },
-              {
-                scr: truongSaScr,
-                off: spec.archipelagos.truongSaOffset,
-                key: 'ts',
-              },
+              { scr: hoangSaScr, off: spec.archipelagos.hoangSaOffset, key: 'hs' },
+              { scr: truongSaScr, off: spec.archipelagos.truongSaOffset, key: 'ts' },
             ].map((item) => {
               const f = labelZoomFactor * Math.max(0.84, Math.min(1.16, item.scr.k));
               const lx = item.scr.x + item.off[0] * f;
@@ -740,25 +776,26 @@ export const VnDataNetworkScene: React.FC<VnDataNetworkProps> = ({
             pointerEvents: 'none',
             padding: '4px 10px',
             borderRadius: 999,
-            backgroundColor: 'rgba(8, 16, 30, 0.78)',
+            backgroundColor: 'rgba(8, 16, 30, 0.82)',
             border: `1px solid ${spec.theme.primaryGlow}`,
             color: '#ffffff',
             fontSize: 13,
             fontWeight: 700,
             letterSpacing: '0.14em',
             whiteSpace: 'nowrap',
-            boxShadow: `0 0 18px rgba(0,0,0,0.65)`,
+            boxShadow: '0 0 18px rgba(0,0,0,0.65)',
           }}
         >
           {spec.language === 'en' ? 'VIETNAM' : 'VIỆT NAM'}
         </div>
       )}
 
-      {/* HTML Text Labels in 2D Screen Space (scale cleanly with camera zoom) */}
+      {/* 2D HTML City Labels */}
       {detailLabelsOpacity > 0.01 &&
         projectedPins.map((p) => {
           const pinFactor = labelZoomFactor * Math.max(0.84, Math.min(1.16, p.scr.k));
-          const textScale = labelZoomFactor * Math.pow(Math.max(0.86, Math.min(1.14, p.scr.k)), 0.55);
+          const textScale =
+            labelZoomFactor * Math.pow(Math.max(0.86, Math.min(1.14, p.scr.k)), 0.55);
           const lx = p.scr.x + p.labelOffset[0] * pinFactor;
           const ly = p.scr.y + p.labelOffset[1] * pinFactor;
           const isRightAlign = p.align === 'right';
@@ -770,7 +807,7 @@ export const VnDataNetworkScene: React.FC<VnDataNetworkProps> = ({
                 left: isRightAlign ? undefined : lx + 8 * pinFactor,
                 right: isRightAlign ? width - lx + 8 * pinFactor : undefined,
                 top: ly,
-                transform: `translateY(-50%)`,
+                transform: 'translateY(-50%)',
                 opacity: p.reveal * detailLabelsOpacity,
                 color: spec.theme.labelColor,
                 fontSize: (p.isHub ? 20 : 17) * textScale,
@@ -779,17 +816,14 @@ export const VnDataNetworkScene: React.FC<VnDataNetworkProps> = ({
                 whiteSpace: 'nowrap',
                 textShadow:
                   '0 2px 10px rgba(0,0,0,0.92), 0 0 18px rgba(0,0,0,0.65)',
-                display: 'flex',
-                alignItems: 'center',
-                gap: 6,
               }}
             >
-              <span>{p.label}</span>
+              {p.label}
             </div>
           );
         })}
 
-      {/* Archipelago sovereignty labels (scale cleanly with camera zoom) */}
+      {/* Archipelago sovereignty labels */}
       {spec.archipelagos.enabled && detailLabelsOpacity > 0.01 && (
         <>
           {[
@@ -809,7 +843,8 @@ export const VnDataNetworkScene: React.FC<VnDataNetworkProps> = ({
             },
           ].map((item) => {
             const f = labelZoomFactor * Math.max(0.84, Math.min(1.16, item.scr.k));
-            const tf = labelZoomFactor * Math.pow(Math.max(0.86, Math.min(1.14, item.scr.k)), 0.55);
+            const tf =
+              labelZoomFactor * Math.pow(Math.max(0.86, Math.min(1.14, item.scr.k)), 0.55);
             return (
               <div
                 key={item.key}
@@ -818,7 +853,7 @@ export const VnDataNetworkScene: React.FC<VnDataNetworkProps> = ({
                   left: item.scr.x + item.off[0] * f + 6 * f,
                   top: item.scr.y + item.off[1] * f,
                   transform: 'translateY(-50%)',
-                  opacity: islandReveal * detailLabelsOpacity,
+                  opacity: detailLabelsOpacity,
                   pointerEvents: 'none',
                   whiteSpace: 'nowrap',
                 }}
@@ -857,8 +892,6 @@ export const VnDataNetworkScene: React.FC<VnDataNetworkProps> = ({
           position: 'absolute',
           left: 34,
           top: 28,
-          opacity: hudReveal,
-          transform: `translateY(${(1 - hudReveal) * -8}px)`,
           maxWidth: 385,
         }}
       >
@@ -921,7 +954,6 @@ export const VnDataNetworkScene: React.FC<VnDataNetworkProps> = ({
           position: 'absolute',
           right: 32,
           top: 28,
-          opacity: hudReveal * 0.94,
           display: 'flex',
           alignItems: 'center',
           gap: 8,
@@ -946,13 +978,12 @@ export const VnDataNetworkScene: React.FC<VnDataNetworkProps> = ({
         <span>REMOTION • EPSG:3857 • 0 CR VIDEO</span>
       </div>
 
-      {/* Bottom-Left Subtle Source Line */}
+      {/* Bottom-Left Source Line */}
       <div
         style={{
           position: 'absolute',
           left: 36,
           bottom: 22,
-          opacity: hudReveal * 0.78,
           color: '#94a3b8',
           fontSize: 10.5,
           fontFamily: MONO_STACK,
@@ -962,14 +993,13 @@ export const VnDataNetworkScene: React.FC<VnDataNetworkProps> = ({
         Basemap: NASA Blue Marble • Boundary: GeoJSON (63 provinces, Hoàng Sa &amp; Trường Sa)
       </div>
 
-      {/* Bottom-Right AI / Code Disclosure Label (Law 134/2025/QH15) */}
+      {/* Bottom-Right AI / Code Disclosure Label */}
       {spec.aiLabel.enabled && (
         <div
           style={{
             position: 'absolute',
             right: 32,
             bottom: 20,
-            opacity: hudReveal * 0.92,
             padding: '4px 10px',
             borderRadius: 4,
             backgroundColor: 'rgba(8, 15, 28, 0.78)',
@@ -983,7 +1013,7 @@ export const VnDataNetworkScene: React.FC<VnDataNetworkProps> = ({
         </div>
       )}
 
-      {/* Subtle Bottom Progress Hairline */}
+      {/* Bottom Progress Hairline */}
       <div
         style={{
           position: 'absolute',

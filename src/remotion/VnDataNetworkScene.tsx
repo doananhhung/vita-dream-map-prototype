@@ -124,16 +124,16 @@ function createFeatheredImage(img: HTMLImageElement): HTMLCanvasElement {
   ctx.globalCompositeOperation = 'destination-in';
   const gx = ctx.createLinearGradient(0, 0, c.width, 0);
   gx.addColorStop(0, 'rgba(0,0,0,0)');
-  gx.addColorStop(0.12, 'rgba(0,0,0,1)');
-  gx.addColorStop(0.88, 'rgba(0,0,0,1)');
+  gx.addColorStop(0.07, 'rgba(0,0,0,1)');
+  gx.addColorStop(0.93, 'rgba(0,0,0,1)');
   gx.addColorStop(1, 'rgba(0,0,0,0)');
   ctx.fillStyle = gx;
   ctx.fillRect(0, 0, c.width, c.height);
 
   const gy = ctx.createLinearGradient(0, 0, 0, c.height);
   gy.addColorStop(0, 'rgba(0,0,0,0)');
-  gy.addColorStop(0.12, 'rgba(0,0,0,1)');
-  gy.addColorStop(0.88, 'rgba(0,0,0,1)');
+  gy.addColorStop(0.07, 'rgba(0,0,0,1)');
+  gy.addColorStop(0.93, 'rgba(0,0,0,1)');
   gy.addColorStop(1, 'rgba(0,0,0,0)');
   ctx.fillStyle = gy;
   ctx.fillRect(0, 0, c.width, c.height);
@@ -228,14 +228,14 @@ export const VnDataNetworkScene: React.FC<VnDataNetworkProps> = ({
   });
   const effectiveFromTiltDeg = spec.camera.fromTiltDeg * tiltDistanceFactor;
 
-  const zoomProgress = interpolate(frame, [0, Math.round(fps * 9.0)], [0, 1], {
+  const zoomProgress = interpolate(frame, [0, Math.round(fps * 8.5)], [0, 1], {
     extrapolateLeft: 'clamp',
     extrapolateRight: 'clamp',
-    easing: Easing.bezier(0.32, 0.08, 0.24, 1),
+    easing: Easing.inOut(Easing.cubic),
   });
   const driftProgress = interpolate(
     frame,
-    [Math.round(fps * 9.0), durationInFrames - 1],
+    [Math.round(fps * 8.5), durationInFrames - 1],
     [0, 1],
     { extrapolateLeft: 'clamp', extrapolateRight: 'clamp' },
   );
@@ -263,15 +263,18 @@ export const VnDataNetworkScene: React.FC<VnDataNetworkProps> = ({
   const labelZoomFactor = Math.max(0.68, Math.min(1.16, scale / toScale));
   const [camMx, camMy] = geoToMapPx(camLon, camLat, BASEMAP_META);
 
-  const regionalOpacity = interpolate(zoom, [2.75, 3.85], [0, 1], {
+  // Cross-fade regional high-res raster smoothly while keeping world layer drawn underneath
+  // until the regional tile fully covers the 1600x960 canvas (zoom >= 5.55).
+  const regionalOpacity = interpolate(zoom, [3.2, 4.4], [0, 1], {
     extrapolateLeft: 'clamp',
     extrapolateRight: 'clamp',
   });
-  const countryLabelOpacity = interpolate(zoom, [3.15, 3.9], [1, 0], {
+  // Strict non-overlapping windows: VIỆT NAM beacon disappears cleanly before city labels fade in
+  const countryLabelOpacity = interpolate(zoom, [3.1, 3.55], [1, 0], {
     extrapolateLeft: 'clamp',
     extrapolateRight: 'clamp',
   });
-  const detailLabelsOpacity = interpolate(zoom, [3.45, 4.15], [0, 1], {
+  const detailLabelsOpacity = interpolate(zoom, [3.7, 4.3], [0, 1], {
     extrapolateLeft: 'clamp',
     extrapolateRight: 'clamp',
   });
@@ -297,12 +300,13 @@ export const VnDataNetworkScene: React.FC<VnDataNetworkProps> = ({
     ctx.scale(scale, scale);
     ctx.translate(-camMx, -camMy);
 
-    // 1. Global world basemap (seamless horizontal wrap, only drawn when visible)
-    if (rasters.world && regionalOpacity < 0.999) {
+    // 1. Global world basemap (always kept behind regional tile so feathered edges never expose black void)
+    const showWorldLayer = Boolean(rasters.world);
+    if (rasters.world && showWorldLayer) {
       const worldLeftOnScreen = (WORLD_LEFT - camMx) * scale + PLANE_W / 2;
       const worldDrawW = WORLD_PX_W * scale;
       // Draw only wrap copies that actually intersect [0..PLANE_W]
-      const minWrap = Math.floor((-worldLeftOnScreen) / worldDrawW);
+      const minWrap = Math.floor(-worldLeftOnScreen / worldDrawW);
       const maxWrap = Math.floor((PLANE_W - worldLeftOnScreen) / worldDrawW);
       for (let w = minWrap; w <= maxWrap; w++) {
         ctx.drawImage(
@@ -352,7 +356,7 @@ export const VnDataNetworkScene: React.FC<VnDataNetworkProps> = ({
       // Repaint clean satellite inside mainland so internal province strokes disappear when toggled off
       ctx.save();
       ctx.clip(combinedPath2D);
-      if (rasters.world && regionalOpacity < 0.999) {
+      if (rasters.world && showWorldLayer) {
         ctx.drawImage(rasters.world, WORLD_LEFT, WORLD_TOP, WORLD_PX_W, WORLD_PX_H);
       }
       if (rasters.regional && regionalOpacity > 0.005) {

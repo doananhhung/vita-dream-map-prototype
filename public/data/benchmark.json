@@ -1,6 +1,6 @@
 {
-  "measuredAt": "2026-12-20T15:45:34.234Z",
-  "bundleSeconds": 1.1,
+  "measuredAt": "2026-12-21T02:12:20.552Z",
+  "bundleSeconds": 1.7,
   "machine": {
     "cpuModel": "AMD Ryzen 9 8940HX with Radeon Graphics",
     "cpuCores": 32,
@@ -23,9 +23,9 @@
       "durationSec": 12,
       "fps": 30,
       "resolution": "1280x720",
-      "renderSeconds": 31,
-      "effectiveFps": 11.6,
-      "fileSizeMb": 4.91
+      "renderSeconds": 41.5,
+      "effectiveFps": 8.7,
+      "fileSizeMb": 2.75
     },
     {
       "id": "v2-en",
@@ -35,9 +35,9 @@
       "durationSec": 12,
       "fps": 30,
       "resolution": "1280x720",
-      "renderSeconds": 30.3,
-      "effectiveFps": 11.9,
-      "fileSizeMb": 4.98
+      "renderSeconds": 40,
+      "effectiveFps": 9,
+      "fileSizeMb": 2.75
     }
   ]
 }

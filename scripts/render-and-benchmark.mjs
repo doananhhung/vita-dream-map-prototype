@@ -119,16 +119,19 @@ async function main() {
       `Rendering ${job.filename} (${composition.durationInFrames} frames, ${composition.width}x${composition.height}, ${composition.fps}fps)...`,
     );
     const t0 = Date.now();
+    const rawOutPath = path.join(OUT_DIR, `raw-${job.filename}`);
     let lastPct = -10;
     await renderMedia({
       composition,
       serveUrl,
       codec: 'h264',
+      imageFormat: 'png',
       pixelFormat: 'yuv420p',
-      outputLocation: outPath,
+      muted: true,
+      outputLocation: rawOutPath,
       inputProps,
       browserExecutable,
-      crf: 21,
+      crf: 20,
       onProgress: ({ progress }) => {
         const pct = Math.floor(progress * 100);
         if (pct >= lastPct + 20 || pct === 100) {
@@ -137,6 +140,33 @@ async function main() {
         }
       },
     });
+    // Normalize strictly to standard TV-range yuv420p, no stray audio track, faststart for web streaming
+    execFileSync(
+      'ffmpeg',
+      [
+        '-y',
+        '-i',
+        rawOutPath,
+        '-map',
+        '0:v:0',
+        '-an',
+        '-c:v',
+        'libx264',
+        '-pix_fmt',
+        'yuv420p',
+        '-color_range',
+        'tv',
+        '-crf',
+        '20',
+        '-preset',
+        'medium',
+        '-movflags',
+        '+faststart',
+        outPath,
+      ],
+      { stdio: 'pipe' },
+    );
+    await fs.rm(rawOutPath, { force: true });
     const renderSeconds = Math.round(((Date.now() - t0) / 1000) * 10) / 10;
     process.stdout.write('\n');
 
